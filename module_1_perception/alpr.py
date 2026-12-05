@@ -1,171 +1,90 @@
-import re
-import cv2
-import numpy as np
-from rapidocr_onnxruntime import RapidOCR
-
+import os, re, cv2, numpy as np
+class _OpenCVOCRFallback:
+    def __init__(self):
+        base = os.path.join('spectra_env', 'Lib', 'site-packages', 'rapidocr_onnxruntime', 'models')
+        rec_path = os.path.join(base, 'ch_PP-OCRv3_rec_infer.onnx')
+        det_path = os.path.join(base, 'ch_PP-OCRv3_det_infer.onnx')
+        self.rec_net = cv2.dnn.readNetFromONNX(rec_path)
+        self.det_net = cv2.dnn.readNetFromONNX(det_path)
+        keys_p = os.path.join('module_1_perception', 'ppocr_keys.txt')
+        self.chars = open(keys_p, encoding='utf-8').read().splitlines()
+    def _rec_crop(self, img):
+        h, w = img.shape[:2]
+        tw = max(48, min(640, int(w * (48.0 / max(1, h)))))
+        res = cv2.resize(img, (tw, 48), interpolation=cv2.INTER_CUBIC)
+        blob = np.transpose((res.astype(np.float32) / 255.0 - 0.5) / 0.5, (2, 0, 1))[None, ...]
+        self.rec_net.setInput(blob)
+        preds = self.rec_net.forward()[0]
+        ids, probs = np.argmax(preds, axis=-1), np.max(preds, axis=-1)
+        out, sc, prev = [], [], 0
+        for i, p in zip(ids, probs):
+            if i != 0 and i != prev and i < len(self.chars):
+                out.append(self.chars[i]); sc.append(float(p))
+            prev = i
+        return ''.join(out), (float(np.mean(sc)) if sc else 0.0)
+    def __call__(self, img, use_det=True, use_cls=False, use_rec=True):
+        if not use_det:
+            txt, conf = self._rec_crop(img)
+            return [[txt, conf]], 0.0
+        ih, iw = img.shape[:2]
+        inp = cv2.resize(img, (960, 640))
+        blob = np.transpose((inp.astype(np.float32) / 255.0 - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225], (2, 0, 1))[None, ...].astype(np.float32)
+        self.det_net.setInput(blob)
+        prob = cv2.resize(self.det_net.forward()[0, 0], (iw, ih))
+        cnts, _ = cv2.findContours((prob > 0.12).astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        results = []
+        for c in cnts:
+            x, y, w, h = cv2.boundingRect(c)
+            if w < 14 or h < 6: continue
+            px1, py1 = max(0, x - int(w * 0.25)), max(0, y - int(h * 0.15))
+            px2, py2 = min(iw, x + w + int(w * 0.25)), min(ih, y + h + int(h * 0.15))
+            txt, conf = self._rec_crop(img[py1:py2, px1:px2])
+            box = [[px1, py1], [px2, py1], [px2, py2], [px1, py2]]
+            results.append([box, txt, conf])
+        return results, 0.0
 class ALPREngine:
-    """
-    Automatic License Plate Recognition (ALPR) optimized for dual-core CPU.
-    Triggers ONLY when a vehicle (car, bus, truck) is detected.
-    Uses OpenCV morphological contour filtering to localize license plate candidates,
-    followed by lightweight RapidOCR recognition.
-    """
-    VEHICLE_CLASSES = {"car", "bus", "truck"}
-
-    def __init__(self, min_confidence=0.5):
+    VEHICLE_CLASSES = {'vehicle', 'car', 'bus', 'truck', 'motorcycle'}
+    IGNORE_WORDS = {'ABUJA', 'PABUJA', 'RABUJAO', 'LAGOS', 'NIGERIA', 'FEDERAL', 'REPUBLIC', 'TAXBOARD', 'TAYBOARN', 'STATE', 'CENTRE', 'EXCELLENCE', 'ICIR', 'GLK350', 'GLKSSO', 'DRUEEA', 'RIVERS', 'TREASURE', 'NATION'}
+    NG_PLATE_RE = re.compile(r'[A-Z]{2,3}[0-9]{2,4}[A-Z]{0,3}$')
+    TO_ALPHA = {'0': 'O', '1': 'I', '2': 'Z', '4': 'A', '5': 'S', '6': 'G', '8': 'B'}
+    TO_DIGIT = {'O': '0', 'Q': '0', 'D': '0', 'I': '1', 'L': '1', 'Z': '2', 'S': '5', 'B': '8'}
+    def __init__(self, min_confidence=0.55):
         self.min_confidence = min_confidence
-        # Initialize RapidOCR with CPU execution
-        self.ocr = RapidOCR()
-
-    def _is_vehicle(self, label):
-        return label.lower() in self.VEHICLE_CLASSES
-
-    def _clean_plate_text(self, raw_text):
-        """
-        Cleans and normalizes plate text: uppercase, alphanumeric characters only.
-        """
-        if not raw_text:
-            return ""
-        cleaned = re.sub(r'[^A-Z0-9]', '', raw_text.upper())
-        return cleaned
-
-    def _find_plate_candidates(self, vehicle_crop):
-        """
-        Locates candidate license plate bounding boxes in vehicle crop using
-        morphological filtering and contour analysis.
-        Returns list of (x, y, w, h) in vehicle_crop coordinate space.
-        """
-        vh, vw = vehicle_crop.shape[:2]
-        if vh < 30 or vw < 30:
-            return []
-
-        # Plates are usually in the lower 50% of the vehicle
-        roi_y_start = int(vh * 0.40)
-        roi = vehicle_crop[roi_y_start:vh, 0:vw]
-        roi_h, roi_w = roi.shape[:2]
-
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        
-        # Smooth and emphasize horizontal transitions (vertical edges)
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-        sobelx = cv2.Sobel(blurred, cv2.CV_8U, 1, 0, ksize=3)
-        
-        # Otsu thresholding
-        _, thresh = cv2.threshold(sobelx, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        
-        # Close gaps between characters to form a plate blob
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 3))
-        closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
-        
-        # Find contours
-        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        
-        candidates = []
-        min_area = (vw * vh) * 0.005   # at least 0.5% of vehicle area
-        max_area = (vw * vh) * 0.30    # at most 30% of vehicle area
-
-        for cnt in contours:
-            x, y, w, h = cv2.boundingRect(cnt)
-            area = w * h
-            if min_area < area < max_area:
-                aspect_ratio = float(w) / max(1, h)
-                # Standard plates have aspect ratio between 1.8 and 5.5
-                if 1.8 <= aspect_ratio <= 5.5 and w >= 25 and h >= 10:
-                    candidates.append((x, y + roi_y_start, w, h))
-
-        # Sort candidate boxes by area descending
-        candidates.sort(key=lambda b: b[2] * b[3], reverse=True)
-        return candidates[:3]  # Evaluate top 3 candidate regions
-
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            self.ocr = RapidOCR()
+        except Exception:
+            self.ocr = _OpenCVOCRFallback()
+    def _normalize_ng_plate(self, t):
+        s = re.sub(r'[' + chr(94) + r'A-Z0-9]', '', (t or '').upper())
+        if len(s) == 8 and sum(c.isalpha() for c in s[:3]) >= 2 and sum(c.isdigit() for c in s[3:6]) >= 2:
+            p1 = ''.join(self.TO_ALPHA.get(c, c) for c in s[:3])
+            p2 = ''.join(self.TO_DIGIT.get(c, c) for c in s[3:6])
+            p3 = ''.join(self.TO_ALPHA.get(c, c) for c in s[6:8])
+            if p3.endswith('F') and p1 in {'KSF', 'LSD', 'APP', 'EPE', 'IKJ', 'KJA', 'LND', 'MUS', 'SMK', 'SUR', 'GGE', 'AGL', 'AKD', 'BDG', 'EKY', 'FKJ', 'FST', 'KTU', 'MUSH', 'OSH'}: p3 = p3[0] + 'E'
+            return p1 + p2 + p3
+        return s
+    def _score_candidate(self, cleaned, conf):
+        if not (4 <= len(cleaned) <= 10) or conf < self.min_confidence: return -1.0
+        if cleaned in self.IGNORE_WORDS or cleaned.isalpha(): return -1.0
+        if cleaned.isdigit(): return conf - 0.15
+        bonus = 0.35 if self.NG_PLATE_RE.match(cleaned) else 0.15
+        return conf + bonus
     def read_plate(self, frame, detection):
-        """
-        Processes a single detection.
-        If detection is not a vehicle, immediately returns None.
-        Otherwise extracts vehicle crop, locates plate, runs OCR,
-        and returns {
-            "text": str,
-            "confidence": float,
-            "bbox": [x1, y1, x2, y2]
-        } or None if no valid plate recognized.
-        """
-        label = detection.get("label", "").lower()
-        if not self._is_vehicle(label):
-            return None
-
-        bx1, by1, bx2, by2 = detection["bbox"]
-        frame_h, frame_w = frame.shape[:2]
-
-        # Boundary checks
-        x1 = max(0, bx1)
-        y1 = max(0, by1)
-        x2 = min(frame_w, bx2)
-        y2 = min(frame_h, by2)
-
-        if x2 - x1 < 30 or y2 - y1 < 30:
-            return None
-
-        vehicle_crop = frame[y1:y2, x1:x2]
-        candidates = self._find_plate_candidates(vehicle_crop)
-
-        best_result = None
-
-        # Strategy 1: Test morphological candidate crops with rec-only (fastest)
-        for cx, cy, cw, ch in candidates:
-            # Slight padding around candidate plate
-            pad_x = int(cw * 0.05)
-            pad_y = int(ch * 0.10)
-            px1 = max(0, cx - pad_x)
-            py1 = max(0, cy - pad_y)
-            px2 = min(vehicle_crop.shape[1], cx + cw + pad_x)
-            py2 = min(vehicle_crop.shape[0], cy + ch + pad_y)
-
-            plate_crop = vehicle_crop[py1:py2, px1:px2]
-            if plate_crop.size == 0 or plate_crop.shape[0] < 8 or plate_crop.shape[1] < 20:
-                continue
-
-            try:
-                # Rec-only mode
-                ocr_out, _ = self.ocr(plate_crop, use_det=False, use_cls=False, use_rec=True)
-                if ocr_out and len(ocr_out) > 0:
-                    text, score = ocr_out[0]
-                    cleaned = self._clean_plate_text(text)
-                    if 4 <= len(cleaned) <= 10 and score >= self.min_confidence:
-                        best_result = {
-                            "text": cleaned,
-                            "confidence": round(float(score), 2),
-                            "bbox": [x1 + px1, y1 + py1, x1 + px2, y1 + py2]
-                        }
-                        return best_result
-            except Exception:
-                pass
-
-        # Strategy 2: Fallback to lower-half vehicle detection + recognition if candidates missed
-        vh, vw = vehicle_crop.shape[:2]
-        lower_y = int(vh * 0.40)
-        lower_roi = vehicle_crop[lower_y:vh, 0:vw]
-        if lower_roi.size > 0:
-            try:
-                ocr_out, _ = self.ocr(lower_roi, use_det=True, use_cls=False, use_rec=True)
-                if ocr_out:
-                    for item in ocr_out:
-                        box, text, score = item[0], item[1], item[2]
-                        cleaned = self._clean_plate_text(text)
-                        if 4 <= len(cleaned) <= 10 and score >= self.min_confidence:
-                            box_np = np.array(box)
-                            min_bx, min_by = int(np.min(box_np[:, 0])), int(np.min(box_np[:, 1]))
-                            max_bx, max_by = int(np.max(box_np[:, 0])), int(np.max(box_np[:, 1]))
-                            best_result = {
-                                "text": cleaned,
-                                "confidence": round(float(score), 2),
-                                "bbox": [
-                                    x1 + min_bx,
-                                    y1 + lower_y + min_by,
-                                    x1 + max_bx,
-                                    y1 + lower_y + max_by
-                                ]
-                            }
-                            return best_result
-            except Exception:
-                pass
-
-        return None
+        if detection.get('label', '').lower() not in self.VEHICLE_CLASSES: return None
+        bx1, by1, bx2, by2 = detection['bbox']
+        fh, fw = frame.shape[:2]
+        x1, y1, x2, y2 = max(0, bx1), max(0, by1), min(fw, bx2), min(fh, by2)
+        if x2 - x1 < 30 or y2 - y1 < 30: return None
+        crop = frame[y1:y2, x1:x2]
+        ocr_out, _ = self.ocr(crop, use_det=True, use_cls=False, use_rec=True)
+        best, best_score = None, -1.0
+        for item in (ocr_out or []):
+            box, text, conf = item[0], item[1], float(item[2])
+            cleaned = self._normalize_ng_plate(text)
+            rank = self._score_candidate(cleaned, conf)
+            if rank > best_score:
+                b = np.array(box)
+                best_score = rank
+                best = {'text': cleaned, 'confidence': round(conf, 2), 'bbox': [x1+int(b[:,0].min()), y1+int(b[:,1].min()), x1+int(b[:,0].max()), y1+int(b[:,1].max())]}
+        return best

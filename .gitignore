@@ -35,3 +35,11 @@ desktop.ini
 *.log
 *.tmp
 scratch/
+spectra_env/
+*.pyc
+patch_alpr.py
+*.db-shm
+*.db-wal
+outputs/
+test_outputs/
+test_outputs_035/
